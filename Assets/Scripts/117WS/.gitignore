@@ -1,0 +1,9 @@
+# Only the shared MapSandbox scene is versioned in 117WS.
+*.unity
+*.unity.meta
+!/Map/Samples/MapSandbox.unity
+!/Map/Samples/MapSandbox.unity.meta
+
+# Local Unity test scripts, assemblies, fixtures, and their metadata.
+Tests/
+Tests.meta
