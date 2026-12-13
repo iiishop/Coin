@@ -1,0 +1,5 @@
+{
+    "name": "Menu.EditModeTests",
+    "includePlatforms": ["Editor"],
+    "optionalUnityReferences": ["TestAssemblies"]
+}
