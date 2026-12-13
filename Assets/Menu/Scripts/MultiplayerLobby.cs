@@ -279,19 +279,20 @@ namespace Coin.Menu
 
         private void ShowDirect()
         {
-            var panel = ShowDialog("Direct Dialog", "直接连接", "输入服务器的 IPv4 地址和端口。");
-            var address = Field(panel, "Server Address", $"192.168.1.10:{LanProtocol.SessionPort}", 25,
+            var panel = ShowDialog("Direct Dialog", "直接连接",
+                $"输入 IPv4 或主机名，可附端口（默认 {LanProtocol.SessionPort}）。");
+            var address = Field(panel, "Server Address", "例如 localhost:38384", 0,
                 new Rect(36, 119, 528, 52));
             var error = Label(panel, "Address Error", "", 19, Red, new Rect(36, 180, 528, 40));
             ActionButton(panel, "Join Address", "加入服务器", new Rect(341, 248, 223, 52), true)
                 .onClick.AddListener(() =>
                 {
-                    if (!JoinTarget.TryParseIpv4(address.text, out var ip, out ushort port))
+                    if (!DirectJoinAddress.TryParse(address.text, out var destination, out string message))
                     {
-                        error.text = "请输入有效的 IPv4 地址和 1–65535 端口";
+                        error.text = message;
                         return;
                     }
-                    BeginJoin(new JoinTarget(LanProtocol.Transport, $"{ip}:{port}"));
+                    client.BeginDirect(destination, Time.unscaledTimeAsDouble);
                 });
             DialogCancel(panel, DismissDialog);
             address.ActivateInputField();
@@ -389,9 +390,9 @@ namespace Coin.Menu
                     chatInput.SetTextWithoutNotify("");
                     roomPage.gameObject.SetActive(false);
                     browser.gameObject.SetActive(true);
-                    feedback.text = message;
                     if (!string.IsNullOrEmpty(message))
                         Refresh();
+                    feedback.text = message;
                     break;
                 case JoinState.Connecting:
                     var pending = ShowDialog("Joining Dialog", message, "");
@@ -695,6 +696,8 @@ namespace Coin.Menu
             dirty = true;
             server?.CloseRoom();
             client?.Dispose();
+            if (dialog != null)
+                DismissDialog();
         }
 
         private Button ActionButton(RectTransform parent, string name, string caption, Rect bounds, bool primary = false)

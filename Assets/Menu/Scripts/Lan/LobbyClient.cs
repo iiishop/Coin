@@ -1,4 +1,8 @@
 using System;
+using System.Net;
+using System.Net.Sockets;
+using System.Threading;
+using System.Threading.Tasks;
 using UnityEngine;
 
 namespace Coin.Menu.Lan
@@ -7,7 +11,13 @@ namespace Coin.Menu.Lan
 
     internal sealed class LobbyClient : IDisposable
     {
+        private const double DnsTimeoutSeconds = 5;
+        private const string DnsFailure = "域名解析失败";
+
         private readonly JoinAdapters adapters;
+        private readonly Func<string, Task<IPAddress[]>> resolveHost;
+        private Task<IPAddress[]> pendingLookup;
+        private ushort pendingPort;
         private ILanLink link;
         private JoinTarget target;
         private string ticket;
@@ -24,12 +34,48 @@ namespace Coin.Menu.Lan
         internal event Action<JoinState, string> StateChanged;
         internal event Action<Message> Received;
 
-        internal LobbyClient(JoinAdapters adapters) => this.adapters = adapters;
-
-        internal bool Begin(JoinTarget destination, double now, string hostTicket = null)
+        internal LobbyClient(JoinAdapters adapters, Func<string, Task<IPAddress[]>> resolveHost = null)
         {
-            if (State != JoinState.Idle)
-                return false;
+            this.adapters = adapters;
+            this.resolveHost = resolveHost ?? Dns.GetHostAddressesAsync;
+        }
+
+        internal bool Begin(JoinTarget destination, double now, string hostTicket = null) =>
+            PrepareToJoin() && Open(destination, now, hostTicket);
+
+        internal void BeginDirect(DirectJoinAddress address, double now)
+        {
+            if (!PrepareToJoin())
+                return;
+            if (address.Ipv4 != null)
+            {
+                Open(new JoinTarget(LanProtocol.Transport, $"{address.Ipv4}:{address.Port}"), now);
+                return;
+            }
+
+            try
+            {
+                pendingLookup = resolveHost(address.Host);
+            }
+            catch (Exception error) when (error is ArgumentException || error is SocketException)
+            {
+                Change(JoinState.Idle, DnsFailure);
+                return;
+            }
+            pendingPort = address.Port;
+            deadline = now + DnsTimeoutSeconds;
+            Change(JoinState.Connecting, "正在加入…");
+        }
+
+        private bool PrepareToJoin()
+        {
+            if (pendingLookup != null)
+                Dispose();
+            return State == JoinState.Idle;
+        }
+
+        private bool Open(JoinTarget destination, double now, string hostTicket = null)
+        {
             target = destination;
             ticket = hostTicket;
             hello = false;
@@ -42,17 +88,23 @@ namespace Coin.Menu.Lan
             catch (Exception e) when (e is ArgumentException || e is InvalidOperationException ||
                 e is System.Collections.Generic.KeyNotFoundException)
             {
-                StateChanged?.Invoke(JoinState.Idle, "无法连接服务器");
+                Change(JoinState.Idle, "无法连接服务器");
                 return false;
             }
             deadline = now + 8;
             Debug.Log($"[LAN client] joining adapter={target.Adapter} route={target.Route} discovered={target.RoomId != null}");
-            Change(JoinState.Connecting, "正在加入…");
+            if (State != JoinState.Connecting)
+                Change(JoinState.Connecting, "正在加入…");
             return true;
         }
 
         internal void Poll(double now)
         {
+            if (pendingLookup != null)
+            {
+                PollLookup(now);
+                return;
+            }
             var active = link;
             if (active == null)
                 return;
@@ -76,6 +128,34 @@ namespace Coin.Menu.Lan
                 Cancel(State == JoinState.Admitted ? "与服务器的连接已断开" : "无法连接服务器");
             else if (now >= deadline)
                 Cancel("加入超时");
+        }
+
+        private void PollLookup(double now)
+        {
+            if (now >= deadline)
+            {
+                Cancel("域名解析超时");
+                return;
+            }
+
+            // Only the task still owned by this client can open a link or change the UI.
+            var lookup = pendingLookup;
+            if (!lookup.IsCompleted)
+                return;
+
+            pendingLookup = null;
+            if (lookup.Status != TaskStatus.RanToCompletion)
+            {
+                _ = lookup.Exception;
+                Cancel(DnsFailure);
+                return;
+            }
+
+            var ipv4 = Array.Find(lookup.Result, address => address.AddressFamily == AddressFamily.InterNetwork);
+            if (ipv4 == null)
+                Cancel("没有可用的 IPv4 地址");
+            else
+                Open(new JoinTarget(LanProtocol.Transport, $"{ipv4}:{pendingPort}"), now);
         }
 
         private void Handle(Message message, double now)
@@ -163,6 +243,14 @@ namespace Coin.Menu.Lan
 
         public void Dispose()
         {
+            if (pendingLookup != null)
+            {
+                // The OS lookup may finish after cancellation. Observe faults without touching the client.
+                _ = pendingLookup.ContinueWith(static lookup => { _ = lookup.Exception; }, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                pendingLookup = null;
+            }
             link?.Dispose();
             link = null;
             MemberId = 0;

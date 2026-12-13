@@ -1,5 +1,9 @@
 using System.Collections;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using UnityEngine;
 using UnityEngine.EventSystems;
@@ -46,6 +50,83 @@ public sealed class MultiplayerMenuTests
     public IEnumerator CastleTransitionsFromTheLivePose() => SeeModelTransition(1, "DEA-563 Main Castle");
 
     [UnityTest]
+    public IEnumerator LateDnsResultLeavesNewRoomAndConnectionIntact()
+    {
+        const string roomName = "Late DNS test room";
+        const BindingFlags instance = BindingFlags.Instance | BindingFlags.NonPublic;
+        yield return LoadMenu(5);
+        yield return Click(Point(Find<Button>("Multiplayer")));
+        yield return new WaitForSecondsRealtime(0.9f);
+
+        var lobby = GameObject.Find("Multiplayer Lobby").GetComponents<MonoBehaviour>()
+            .Single(behaviour => behaviour.GetType().Name == "MultiplayerLobby");
+        var client = lobby.GetType().GetField("client", instance).GetValue(lobby);
+        var oldLookup = new TaskCompletionSource<IPAddress[]>();
+        var oldLookupStarted = false;
+        System.Func<string, Task<IPAddress[]>> resolve = host =>
+        {
+            if (host != "old.invalid")
+                return Dns.GetHostAddressesAsync(host);
+            oldLookupStarted = true;
+            return oldLookup.Task;
+        };
+        client.GetType().GetField("resolveHost", instance)?.SetValue(client, resolve);
+
+        var serverObject = new GameObject("Direct join socket fixture");
+        try
+        {
+            ushort port;
+            using (var socket = new UdpClient(new IPEndPoint(IPAddress.Any, 0)))
+                port = (ushort)((IPEndPoint)socket.Client.LocalEndPoint).Port;
+            var serverType = System.Type.GetType("Coin.Menu.Lan.LanServer, Assembly-CSharp", throwOnError: true);
+            var server = serverObject.AddComponent(serverType);
+            serverType.GetMethod("StartRoom", instance).Invoke(server,
+                new object[] { roomName, 4, "", port, (System.Action<Scene>)(_ => Object.Destroy(serverObject)) });
+
+            yield return SubmitDirect("old.invalid:1");
+            Assert.That(GameObject.Find("Joining Dialog"), Is.Not.Null,
+                "The menu must accept a hostname and show cancellable join progress while DNS is pending.");
+            Assert.That(oldLookupStarted, Is.True);
+            yield return Click(Point(Find<Button>("Cancel")));
+            Assert.That(Find<Text>("Feedback").text, Is.EqualTo("已取消加入"));
+
+            yield return SubmitDirect($"localhost:{port}");
+            double deadline = Time.realtimeSinceStartupAsDouble + 8;
+            yield return new WaitUntil(() => GameObject.Find("Room Lobby") != null ||
+                Time.realtimeSinceStartupAsDouble >= deadline);
+            Assert.That(Find<Text>("Room Title").text, Is.EqualTo(roomName));
+            var linkField = client.GetType().GetField("link", instance);
+            var activeLink = linkField.GetValue(client);
+            Assert.That(activeLink, Is.Not.Null);
+            var admittedRoom = GameObject.Find("Room Lobby");
+
+            oldLookup.SetResult(new[] { IPAddress.Loopback });
+            yield return new WaitForSecondsRealtime(0.3f);
+            Assert.That(linkField.GetValue(client), Is.SameAs(activeLink));
+            Assert.That(GameObject.Find("Room Lobby"), Is.SameAs(admittedRoom));
+            Assert.That(Find<Text>("Room Title").text, Is.EqualTo(roomName));
+            Assert.That(GameObject.Find("Joining Dialog"), Is.Null);
+            Assert.That(GameObject.Find("Browser"), Is.Null);
+        }
+        finally
+        {
+            Object.Destroy(serverObject);
+        }
+    }
+
+    private IEnumerator SubmitDirect(string destination)
+    {
+        yield return Click(Point(Find<Button>("Direct Connect")));
+        var address = Find<InputField>("Server Address");
+        yield return Click(Point(address));
+        Assert.That(address.isFocused, Is.True);
+        foreach (char character in destination)
+            address.ProcessEvent(new Event { type = EventType.KeyDown, character = character });
+        Assert.That(address.text, Is.EqualTo(destination));
+        yield return Click(Point(Find<Button>("Join Address")));
+    }
+
+    [UnityTest]
     public IEnumerator LobbyControlsRespondAcrossTheirVisibleRegions()
     {
         yield return LoadMenu(5);
@@ -71,7 +152,7 @@ public sealed class MultiplayerMenuTests
         var address = Find<InputField>("Server Address");
         address.text = "300.2.3.4:0";
         yield return Click(Point(Find<Button>("Join Address")));
-        Assert.That(Find<Text>("Address Error").text, Does.Contain("IPv4"));
+        Assert.That(Find<Text>("Address Error").text, Does.Contain("端口"));
         yield return Click(Point(Find<Button>("Cancel")));
         Assert.That(direct.IsInteractable(), Is.True);
 
